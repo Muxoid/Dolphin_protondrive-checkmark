@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""Keeps ~/protondrive and Proton Drive's /my-files/protondrive together, with Proton's official CLI.
+
+  protondrive-sync             the service: local changes go up at once, Proton Drive is checked every 5 minutes
+  protondrive-sync --once      one pass
+  protondrive-sync --open F    download the placeholder F, put the real file in its place and open it
+
+A file that is only on Proton Drive shows here as "<name>.proton", a tiny placeholder; opening it downloads it.
+Nothing is ever deleted on Proton Drive from here: deleting a local copy turns it back into a placeholder.
+A file removed on Proton Drive keeps its local copy. Changed on both sides: the local one becomes a conflict copy.
+"""
+import fcntl, hashlib, json, os, select, shutil, sqlite3, subprocess, sys, tempfile, time
+from datetime import datetime
+
+HOME = os.path.expanduser("~")
+DIR = os.environ.get("PD_DIR") or os.path.join(HOME, "protondrive")
+REMOTE = os.environ.get("PD_REMOTE") or "/my-files/protondrive"
+STATE = os.environ.get("PD_STATE") or os.path.join(HOME, ".local", "state", "protondrive-sync")
+TMP = os.path.join(STATE, "tmp")
+CLI = os.path.join(HOME, ".local", "bin", "proton-drive")
+EXT, MARK = ".proton", "protondrive-placeholder"
+POLL, RETRY, QUIET = 300, 300, 8
+IGNORE_END = (".part", ".crdownload", ".kate-swp", ".swp", "~")
+IGNORE = (".directory", ".DS_Store")
+
+
+class Failed(Exception):
+    pass
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+def notify(title, body="", icon="folder-cloud"):
+    try:
+        subprocess.run(["notify-send", "-a", "Proton Drive", "-i", icon, title, body], timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def cli(*args, timeout=None):
+    r = subprocess.run([CLI, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    if r.returncode:
+        raise Failed((r.stderr.strip() or r.stdout.strip() or "proton-drive failed")[-400:])
+    return r.stdout
+
+
+def db():
+    os.makedirs(TMP, exist_ok=True)
+    d = sqlite3.connect(os.path.join(STATE, "state.db"), timeout=30, isolation_level=None)
+    # what each path held when both sides last agreed; size and mtime save hashing it again
+    d.execute("CREATE TABLE IF NOT EXISTS synced (path TEXT PRIMARY KEY, sha1 TEXT, size INTEGER, mtime INTEGER)")
+    d.execute("CREATE TABLE IF NOT EXISTS dirs (path TEXT PRIMARY KEY)")
+    return d
+
+
+def sha1(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha1").hexdigest()
+
+
+def remote_tree():
+    """{relative path: node} for everything under REMOTE. Raises if any folder can't be read: a partial
+    answer would look like files that are gone."""
+    out, todo = {}, [""]
+    while todo:
+        rel = todo.pop()
+        for n in json.loads(cli("filesystem", "list", f"{REMOTE}/{rel}".rstrip("/"), "-j", timeout=120) or "[]"):
+            name = (n.get("name") or {}).get("value") if (n.get("name") or {}).get("ok") else None
+            if not name or "/" in name or name in (".", "..") or len(name.encode()) > 240 or name.endswith(EXT):
+                log(f"skipped a name on Proton Drive that can't be shown: {name!r}")
+                continue
+            p = f"{rel}/{name}" if rel else name
+            if p in out:
+                log(f"skipped a second item with the same name: {p}")
+                continue
+            if n.get("type") == "folder":
+                out[p] = {"dir": True}
+                todo.append(p)
+            elif n.get("type") == "file":
+                r = n.get("activeRevision") or {}
+                digest = (r.get("claimedDigests") or {}).get("sha1")
+                if str(n.get("mediaType") or "").startswith("application/vnd.proton"):
+                    continue  # Proton Docs and Sheets only open in the browser
+                out[p] = {"dir": False, "sha1": digest, "size": r.get("claimedSize") or n.get("totalStorageSize") or 0,
+                          "mtime": r.get("claimedModificationTime") or n.get("modificationTime")}
+    return out
+
+
+def read_placeholder(path):
+    """The placeholder's data, or None when the file isn't one of ours."""
+    try:
+        if os.path.getsize(path) > 65536:
+            return None
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) and d.get("kind") == MARK else None
+    except (OSError, ValueError):
+        return None
+
+
+def local_tree():
+    files, dirs, holders = {}, set(), set()
+    for base, ds, fs in os.walk(DIR):
+        rel = os.path.relpath(base, DIR)
+        pre = "" if rel == "." else rel + "/"
+        ds[:] = [d for d in ds if not os.path.islink(os.path.join(base, d)) and not d.startswith(".Trash")]
+        dirs.update(pre + d for d in ds)
+        for f in fs:
+            full = os.path.join(base, f)
+            if f.endswith(EXT) and read_placeholder(full):
+                holders.add((pre + f)[: -len(EXT)])
+            elif not os.path.islink(full) and os.path.isfile(full) and f not in IGNORE \
+                    and not f.endswith(IGNORE_END) and not f.startswith(".~lock"):
+                files[pre + f] = os.stat(full)
+    return files, dirs, holders
+
+
+def fetch(rel, node):
+    """Download to TMP, check it, and return the temporary file."""
+    if shutil.disk_usage(TMP).free < (node.get("size") or 0) + 2**30:
+        raise Failed("not enough free disk space")
+    d = tempfile.mkdtemp(dir=TMP)
+    try:
+        cli("filesystem", "download", f"{REMOTE}/{rel}", d)
+        got = os.path.join(d, os.path.basename(rel))
+        if not os.path.isfile(got):
+            raise Failed("the download gave no file")
+        if node.get("sha1") and sha1(got) != node["sha1"]:
+            raise Failed("the downloaded file doesn't match Proton Drive's checksum")
+        if node.get("mtime"):
+            t = datetime.fromisoformat(node["mtime"].replace("Z", "+00:00")).timestamp()
+            os.utime(got, (t, t))
+        return got
+    except BaseException:
+        shutil.rmtree(d, ignore_errors=True)
+        raise
+
+
+def badge(full, st):
+    """Mark a file as synced for the Dolphin plugin (green check). An edit changes the mtime, a copy the inode,
+    so the mark stops counting by itself."""
+    want = f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}".encode()
+    try:
+        if os.getxattr(full, "user.protondrive.synced") == want:
+            return
+    except OSError:
+        pass
+    try:
+        os.setxattr(full, "user.protondrive.synced", want)
+    except OSError:
+        pass
+
+
+def stamp():
+    """Tells open Dolphin windows to look at the marks again."""
+    with open(os.path.join(STATE, "stamp"), "w") as f:
+        f.write(str(time.time_ns()))
+
+
+def record(d, rel, digest):
+    st = os.stat(os.path.join(DIR, rel))
+    d.execute("INSERT OR REPLACE INTO synced VALUES (?,?,?,?)", (rel, digest, st.st_size, st.st_mtime_ns))
+    badge(os.path.join(DIR, rel), st)
+
+
+def one_pass(d):
+    """Bring both sides together. Returns True when something is still being written and needs another look."""
+    os.makedirs(DIR, exist_ok=True)
+    try:
+        remote = remote_tree()
+    except Failed as e:
+        if "not found" not in str(e).lower() or d.execute("SELECT 1 FROM synced LIMIT 1").fetchone():
+            raise
+        cli("filesystem", "create-folder", *REMOTE.rsplit("/", 1), timeout=60)
+        remote = {}
+    files, dirs, holders = local_tree()
+    synced = {r[0]: r[1:] for r in d.execute("SELECT path, sha1, size, mtime FROM synced")}
+    known = {r[0] for r in d.execute("SELECT path FROM dirs")}
+    uploads, again, errors = {}, False, []
+
+    for p, n in remote.items():
+        if n["dir"] and p not in files:
+            os.makedirs(os.path.join(DIR, p), exist_ok=True)
+            d.execute("INSERT OR IGNORE INTO dirs VALUES (?)", (p,))
+
+    for p, st in files.items():
+        full, node, was = os.path.join(DIR, p), remote.get(p), synced.get(p)
+        if time.time() - st.st_mtime < QUIET and st.st_mtime <= time.time():
+            again = True  # maybe still being written
+            continue
+        try:
+            mine = was[0] if was and was[1:] == (st.st_size, st.st_mtime_ns) else sha1(full)
+            if node and node["dir"]:
+                errors.append(f"{p}: is a folder on Proton Drive")
+            elif not node:
+                if not was or mine != was[0]:
+                    uploads.setdefault(os.path.dirname(p), []).append((p, mine))
+                else:  # removed on Proton Drive; the local copy stays and isn't sent again
+                    try:
+                        os.removexattr(full, "user.protondrive.synced")
+                    except OSError:
+                        pass
+            elif mine == node["sha1"]:
+                record(d, p, mine)
+            elif was and node["sha1"] == was[0]:
+                uploads.setdefault(os.path.dirname(p), []).append((p, mine))
+            elif was and mine == was[0] and node["sha1"]:
+                got = fetch(p, node)
+                now = os.stat(full)
+                if (now.st_size, now.st_mtime_ns) == (st.st_size, st.st_mtime_ns):
+                    shutil.move(got, full)
+                    record(d, p, node["sha1"])
+                    log(f"updated from Proton Drive: {p}")
+                else:
+                    again = True
+                shutil.rmtree(os.path.dirname(got), ignore_errors=True)
+            elif node["sha1"]:
+                stem, ext = os.path.splitext(p)
+                copy = f"{stem} (conflict copy {time.strftime('%Y-%m-%d %H%M%S')}){ext}"
+                os.rename(full, os.path.join(DIR, copy))
+                d.execute("DELETE FROM synced WHERE path = ?", (p,))
+                log(f"changed on both sides: kept yours as {copy}")
+                notify("Changed in two places", f"Your version of {os.path.basename(p)} is now \"{os.path.basename(copy)}\"")
+                again = True
+            else:
+                errors.append(f"{p}: Proton Drive gives no checksum, left alone")
+        except (OSError, Failed) as e:
+            errors.append(f"{p}: {e}")
+
+    # folders made here, parents first; one removed on Proton Drive goes when nothing real is left in it
+    made = set()
+    for p in sorted(dirs):
+        if p in remote:
+            continue
+        wanted = any(u == p or u.startswith(p + "/") for u in uploads)
+        if p in known and not wanted:
+            continue
+        try:
+            parent, name = os.path.split(p)
+            cli("filesystem", "create-folder", f"{REMOTE}/{parent}".rstrip("/"), name, timeout=60)
+            d.execute("INSERT OR IGNORE INTO dirs VALUES (?)", (p,))
+            made.add(p)
+        except Failed as e:
+            errors.append(f"{p}: {e}")
+
+    for parent, items in uploads.items():
+        if parent and parent not in remote and parent not in made:
+            continue  # its folder failed above
+        for i in range(0, len(items), 50):
+            part = items[i:i + 50]
+            try:
+                out = cli("filesystem", "upload", "-j", "-f", "create-new-revision", "-d", "merge",
+                          *[os.path.join(DIR, p) for p, _ in part], f"{REMOTE}/{parent}".rstrip("/"))
+                try:
+                    done = json.loads(out.strip().splitlines()[-1])
+                except (ValueError, IndexError):
+                    done = {}
+                if done.get("failedItems"):
+                    raise Failed(json.dumps(done.get("failures"))[:400])
+                for p, digest in part:
+                    if os.path.exists(os.path.join(DIR, p)):
+                        st = files[p]
+                        d.execute("INSERT OR REPLACE INTO synced VALUES (?,?,?,?)", (p, digest, st.st_size, st.st_mtime_ns))
+                        badge(os.path.join(DIR, p), st)
+                    log(f"uploaded: {p}")
+            except Failed as e:
+                errors.append(f"{part[0][0]}: {e}")
+
+    for p, n in remote.items():
+        full = os.path.join(DIR, p)
+        if n["dir"] or os.path.lexists(full):
+            continue
+        d.execute("DELETE FROM synced WHERE path = ?", (p,))
+        text = json.dumps({"kind": MARK, "note": "This file is on Proton Drive. Open it to download it.",
+                           "path": p, "size": n["size"], "sha1": n["sha1"], "mtime": n["mtime"]}, indent=1)
+        try:
+            with open(full + EXT, encoding="utf-8") as f:
+                if f.read() == text:
+                    continue
+            if not read_placeholder(full + EXT):
+                continue  # somebody's own file with that name
+        except (OSError, ValueError):
+            pass
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full + EXT, "w", encoding="utf-8") as f:
+            f.write(text)
+        if p not in holders:
+            log(f"on Proton Drive: {p}")
+    for p in holders:
+        if p not in remote or remote[p]["dir"] or os.path.lexists(os.path.join(DIR, p)):
+            try:
+                os.unlink(os.path.join(DIR, p + EXT))
+            except OSError:
+                pass
+    for p in sorted(known, key=len, reverse=True):
+        if p not in remote and p not in made:
+            try:
+                os.rmdir(os.path.join(DIR, p))  # only ever an empty one
+            except FileNotFoundError:
+                pass
+            except OSError:
+                continue
+            d.execute("DELETE FROM dirs WHERE path = ?", (p,))
+    stamp()
+    if errors:
+        raise Failed("\n".join(errors[:10]))
+    return again
+
+
+def open_placeholder(path):
+    path = os.path.abspath(path)
+    info = read_placeholder(path)
+    if not info:
+        notify("Not a Proton Drive placeholder", os.path.basename(path), "dialog-error")
+        return 1
+    rel = os.path.normpath(str(info["path"]))
+    dest, name = os.path.join(DIR, rel), os.path.basename(rel)
+    if rel.startswith(("..", "/")):
+        return 1
+    d = db()
+    lock = open(os.path.join(TMP, hashlib.sha1(rel.encode()).hexdigest() + ".lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        notify("Already downloading", name)
+        return 0
+    if not os.path.exists(dest):
+        size = info.get("size") or 0
+        if size > 5e6:
+            notify(f"Downloading {name}", f"{size / 1e9:.1f} GB" if size >= 1e9 else f"{size / 1e6:.0f} MB")
+        try:
+            # the placeholder may be minutes old: ask what the file is now
+            n = json.loads(cli("filesystem", "info", f"{REMOTE}/{rel}", "-j", timeout=60))
+            r = n.get("activeRevision") or {}
+            node = {"sha1": (r.get("claimedDigests") or {}).get("sha1"), "size": r.get("claimedSize") or size,
+                    "mtime": r.get("claimedModificationTime") or n.get("modificationTime")}
+            got = fetch(rel, node)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            try:
+                os.link(got, dest)  # never over a file that appeared meanwhile
+            except FileExistsError:
+                pass
+            else:
+                record(d, rel, node["sha1"] or sha1(dest))
+            shutil.rmtree(os.path.dirname(got), ignore_errors=True)
+            stamp()
+            log(f"downloaded: {rel}")
+        except (OSError, ValueError, Failed, subprocess.SubprocessError) as e:
+            log(f"download failed: {rel}: {e}")
+            notify(f"Couldn't download {name}", str(e)[:200], "dialog-error")
+            return 1
+    try:
+        os.unlink(dest + EXT)
+    except OSError:
+        pass
+    if not os.environ.get("PD_NO_OPEN"):
+        subprocess.Popen(["xdg-open", dest], start_new_session=True)
+    return 0
+
+
+def service():
+    d = db()
+    for x in os.listdir(TMP):  # left by a download that was cut off
+        p = os.path.join(TMP, x)
+        if os.path.isdir(p) and time.time() - os.path.getmtime(p) > 86400:
+            shutil.rmtree(p, ignore_errors=True)
+    os.makedirs(DIR, exist_ok=True)
+    watch = subprocess.Popen(["inotifywait", "-m", "-r", "-q", "-e", "close_write,create,moved_to,delete,moved_from",
+                              "--format", "%f", DIR], stdout=subprocess.PIPE)
+    fd, warned, due = watch.stdout.fileno(), False, 0.0
+
+    def changed(wait):
+        """True when a name other than a placeholder's changed within `wait` seconds."""
+        if not select.select([fd], [], [], max(0, wait))[0]:
+            return False
+        data = os.read(fd, 65536)
+        if not data:
+            sys.exit("the folder watcher stopped")  # systemd starts over
+        return any(x and not x.endswith(EXT.encode()) for x in data.split(b"\n"))
+
+    while True:
+        if time.time() < due:
+            if not changed(due - time.time()):
+                continue
+            end = time.time() + 120  # let a burst settle, but not forever
+            quiet = time.time() + QUIET
+            while time.time() < min(quiet, end):
+                if changed(quiet - time.time()):
+                    quiet = time.time() + QUIET
+        start = time.time()
+        try:
+            again = one_pass(d)
+            warned = False
+            # a big tree takes longer to list: check it less often
+            due = time.time() + (QUIET + 2 if again else max(POLL, 20 * (time.time() - start)))
+        except (Failed, OSError, ValueError, subprocess.SubprocessError) as e:
+            log(f"sync problem: {e}")
+            if not warned:
+                notify("Proton Drive sync problem", "Trying again every 5 minutes. Details: journalctl --user -u protondrive-sync", "dialog-warning")
+            warned, due = True, time.time() + RETRY
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--open"]:
+        sys.exit(max([open_placeholder(p) for p in sys.argv[2:]] or [1]))
+    if sys.argv[1:2] == ["--once"]:
+        one_pass(db())
+    else:
+        service()
