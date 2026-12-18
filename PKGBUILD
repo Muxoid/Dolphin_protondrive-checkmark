@@ -9,6 +9,7 @@ license=('MIT')
 depends=('python' 'inotify-tools' 'libnotify' 'kio' 'qt6-base' 'shared-mime-info' 'xdg-utils' 'systemd')
 optdepends=('dolphin: the file manager the badges are for')
 makedepends=('git')
+options=('!debug')
 provides=('dolphin-protondrive')
 conflicts=('dolphin-protondrive')
 install=dolphin-protondrive.install
