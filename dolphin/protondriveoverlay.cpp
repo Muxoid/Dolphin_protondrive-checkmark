@@ -1,5 +1,6 @@
 // Dolphin badge: a green check on files in ~/protondrive that are on this computer and synced.
 // protondrive-sync marks a synced file with the attribute user.protondrive.synced = "inode:size:mtime_ns",
+// marks one being downloaded with user.protondrive.progress = "percent:pid" (a blue arrow and the percentage),
 // and touches ~/.local/state/protondrive-sync/stamp after each pass. See build.sh.
 #include <KOverlayIconPlugin>
 #include <QDir>
@@ -7,6 +8,7 @@
 #include <QFileSystemWatcher>
 #include <QHash>
 #include <QUrl>
+#include <csignal>
 #include <sys/stat.h>
 #include <sys/xattr.h>
 
@@ -33,15 +35,33 @@ public:
             return {};
         if (m_seen.size() > 20000)
             m_seen.clear();
-        const bool ok = synced(path);
-        m_seen.insert(url, ok);
-        return icons(ok);
+        const QStringList now = icons(path);
+        m_seen.insert(url, now);
+        return now;
     }
 
 private:
-    static QStringList icons(bool ok)
+    QStringList icons(const QString &path) const
     {
-        return ok ? QStringList{QStringLiteral("vcs-normal")} : QStringList{};
+        const int percent = downloading(path);
+        if (percent >= 0) {
+            const QString dir = QDir::homePath() + QStringLiteral("/.local/state/protondrive-sync/icons/");
+            return {dir + QStringLiteral("arrow.svg"), dir + QString::number(percent) + QStringLiteral(".svg")};
+        }
+        return synced(path) ? QStringList{QStringLiteral("vcs-normal")} : QStringList{};
+    }
+    // The percentage, or -1 when the file isn't being downloaded.
+    static int downloading(const QString &path)
+    {
+        char buf[64];
+        const ssize_t n = lgetxattr(QFile::encodeName(path).constData(), "user.protondrive.progress", buf, sizeof buf);
+        if (n <= 0)
+            return -1;
+        const QList<QByteArray> parts = QByteArray(buf, n).split(':');
+        const int pid = parts.value(1).toInt();
+        if (pid <= 0 || kill(pid, 0) != 0)
+            return -1; // left by a download that died
+        return qBound(0, parts.value(0).toInt(), 100);
     }
     static bool synced(const QString &path)
     {
@@ -62,16 +82,16 @@ private:
             m_watch.addPath(m_stamp);
         const auto seen = m_seen;
         for (auto it = seen.cbegin(); it != seen.cend(); ++it) {
-            const bool ok = synced(it.key().toLocalFile());
-            if (ok != it.value()) {
-                m_seen.insert(it.key(), ok);
-                Q_EMIT overlaysChanged(it.key(), icons(ok));
+            const QStringList now = icons(it.key().toLocalFile());
+            if (now != it.value()) {
+                m_seen.insert(it.key(), now);
+                Q_EMIT overlaysChanged(it.key(), now);
             }
         }
     }
     const QString m_root, m_stamp;
     QFileSystemWatcher m_watch;
-    QHash<QUrl, bool> m_seen;
+    QHash<QUrl, QStringList> m_seen;
 };
 
 #include "protondriveoverlay.moc"

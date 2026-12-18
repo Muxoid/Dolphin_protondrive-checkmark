@@ -23,6 +23,6 @@ plugin=/usr/lib/qt6/plugins/kf6/overlayicon/protondriveoverlay.so
 cmp -s dolphin/protondriveoverlay.so "$plugin" || sudo install -Dm755 dolphin/protondriveoverlay.so "$plugin"
 
 systemctl --user daemon-reload
-systemctl --user enable protondrive-sync
+systemctl --user reenable protondrive-sync
 systemctl --user restart protondrive-sync
 echo "Installed. Close every Dolphin window and open it again to see the checks."

@@ -1,6 +1,8 @@
 [Unit]
 Description=Sync ~/protondrive with Proton Drive
+# after login: the Proton sign-in is in the keyring, which is locked before that
 After=graphical-session.target
+PartOf=graphical-session.target
 
 [Service]
 ExecStart=%h/.local/bin/protondrive-sync
@@ -9,4 +11,4 @@ RestartSec=60
 Nice=10
 
 [Install]
-WantedBy=graphical-session.target default.target
+WantedBy=graphical-session.target
