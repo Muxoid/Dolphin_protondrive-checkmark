@@ -70,3 +70,7 @@ sudo rm /usr/lib/qt6/plugins/kf6/overlayicon/protondriveoverlay.so
 ## How it works
 
 `protondrive-sync` is a Python service with no dependencies beyond the standard library. It remembers in SQLite what each file held when both sides last agreed, which is how it tells a local change from a remote one. A synced file gets the extended attribute `user.protondrive.synced` (inode, size and modification time), and the Dolphin plugin shows the check while that still matches.
+
+## License
+
+[MIT](LICENSE)
