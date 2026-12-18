@@ -2,7 +2,7 @@
 Type=Application
 Name=Download from Proton Drive
 Icon=folder-cloud
-Exec=@HOME@/.local/bin/protondrive-sync --open %F
+Exec=@BINDIR@/protondrive-sync --open %F
 MimeType=application/x-protondrive-placeholder;
 NoDisplay=true
 StartupNotify=false

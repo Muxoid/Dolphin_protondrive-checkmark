@@ -10,24 +10,34 @@ Keeps `~/protondrive` in step with a `protondrive` folder on Proton Drive, on Li
 
 Unofficial, and not affiliated with Proton. It drives Proton's own [Drive CLI](https://proton.me/support/drive-cli), which handles sign-in and encryption; this project never sees your password.
 
-## Requirements
-
-Made and tested on Arch Linux with Dolphin 26.12, KDE Frameworks 6.33, Qt 6.12 and Proton Drive CLI 0.9.0.
-
-```sh
-sudo pacman -S --needed python inotify-tools libnotify gcc pkgconf qt6-base kio shared-mime-info xdg-utils
-```
-
-Python 3.11 or newer. The folder must be on a filesystem with extended attributes (btrfs, ext4, xfs).
-
 ## Install
 
-1. Download the CLI from [Proton](https://proton.me/download/drive/cli/index.html), save it as `~/.local/bin/proton-drive` and make it executable.
-2. Sign in: `~/.local/bin/proton-drive auth login`
-3. Run `./install.sh`. It asks for sudo once, to put the plugin in `/usr/lib/qt6/plugins/kf6/overlayicon/`.
-4. Close every Dolphin window and open it again.
+**Arch Linux**, as a package:
 
-The plugin path is Arch's; other distributions may use another one.
+```sh
+git clone https://github.com/Muxoid/Dolphin_protondrive-checkmark.git
+cd Dolphin_protondrive-checkmark
+makepkg -si
+protondrive-sync --setup
+```
+
+**Other distributions**, from source:
+
+```sh
+make
+sudo make install
+protondrive-sync --setup
+```
+
+Then close every Dolphin window and open it again.
+
+`--setup` downloads Proton's CLI from proton.me if you don't have it and checks its checksum, opens the Proton sign-in in your browser, and starts the sync. It is also in the app menu as "Set up Proton Drive for Dolphin".
+
+### What it needs
+
+KDE Plasma 6, systemd, Python 3.11 or newer, `inotifywait` (inotify-tools), `notify-send` (libnotify), and to build: make, a C++20 compiler, pkg-config, qmake6, and the development files of Qt 6 Base and KDE Frameworks 6 KIO. `~/protondrive` must be on a filesystem with extended attributes (btrfs, ext4, xfs).
+
+Dolphin plugins are compiled, so build it on the system that will run it. Made and tested on Arch Linux with Dolphin 26.12, KDE Frameworks 6.33, Qt 6.12 and Proton Drive CLI 0.9.0; other distributions are untested. If their folders differ, set `PLUGINDIR`, `MOC` or `KF6INCLUDE` for `make`.
 
 ## How it behaves
 
@@ -63,11 +73,8 @@ This leaves `~/protondrive` and everything on Proton Drive alone.
 
 ```sh
 systemctl --user disable --now protondrive-sync
-rm ~/.local/bin/protondrive-sync ~/.config/systemd/user/protondrive-sync.service
-rm ~/.local/share/applications/protondrive-open.desktop ~/.local/share/mime/packages/protondrive-placeholder.xml
-update-mime-database ~/.local/share/mime
+sudo pacman -R dolphin-protondrive-git     # or, from source: sudo make uninstall
 rm -r ~/.local/state/protondrive-sync
-sudo rm /usr/lib/qt6/plugins/kf6/overlayicon/protondriveoverlay.so
 ```
 
 ## How it works

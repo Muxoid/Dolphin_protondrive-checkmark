@@ -1,3 +1,8 @@
+build/
+src/
+pkg/
+/dolphin-protondrive-git/
+*.pkg.tar*
+__pycache__/
 *.so
 *.moc
-__pycache__/

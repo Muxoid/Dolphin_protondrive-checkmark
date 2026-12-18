@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Set up Proton Drive for Dolphin
+Comment=Sign in to Proton Drive and start syncing ~/protondrive
+Icon=folder-cloud
+Exec=@BINDIR@/protondrive-sync --setup
+Terminal=true
+Categories=Network;FileTransfer;

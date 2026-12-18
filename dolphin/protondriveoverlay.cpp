@@ -2,7 +2,7 @@
 // protondrive-sync marks a synced file with the attribute user.protondrive.synced = "inode:size:mtime_ns",
 // marks one being downloaded with user.protondrive.progress = "percent:pid" (a down arrow and the percentage),
 // one being uploaded with "up:pid" (an up arrow),
-// and touches ~/.local/state/protondrive-sync/stamp after each pass. See build.sh.
+// and touches ~/.local/state/protondrive-sync/stamp after each pass.
 #include <KOverlayIconPlugin>
 #include <QDir>
 #include <QFile>

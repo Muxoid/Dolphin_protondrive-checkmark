@@ -1,0 +1,7 @@
+post_install() {
+  echo "Run as your own user:  protondrive-sync --setup"
+  echo "Then close every Dolphin window and open it again."
+}
+post_upgrade() {
+  echo "To use the new version:  systemctl --user restart protondrive-sync, and reopen Dolphin."
+}

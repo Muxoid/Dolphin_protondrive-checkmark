@@ -2,6 +2,7 @@
 """Keeps ~/protondrive and Proton Drive's /my-files/protondrive together, with Proton's official CLI.
 
   protondrive-sync             the service: local changes go up at once, Proton Drive is checked every 5 minutes
+  protondrive-sync --setup     get Proton's CLI if it's missing, sign in, and start the service
   protondrive-sync --once      one pass
   protondrive-sync --open F    download the placeholder F, put the real file in its place and open it
 
@@ -17,7 +18,9 @@ DIR = os.environ.get("PD_DIR") or os.path.join(HOME, "protondrive")
 REMOTE = os.environ.get("PD_REMOTE") or "/my-files/protondrive"
 STATE = os.environ.get("PD_STATE") or os.path.join(HOME, ".local", "state", "protondrive-sync")
 TMP = os.path.join(STATE, "tmp")
-CLI = os.path.join(HOME, ".local", "bin", "proton-drive")
+OWN_CLI = os.path.join(HOME, ".local", "bin", "proton-drive")
+CLI = OWN_CLI if os.path.exists(OWN_CLI) else shutil.which("proton-drive") or OWN_CLI
+CLI_FEED = "https://proton.me/download/drive/cli/version.json"
 EXT, MARK = ".proton", "protondrive-placeholder"
 POLL, RETRY, QUIET = 300, 300, 8
 IGNORE_END = (".part", ".crdownload", ".kate-swp", ".swp", "~")
@@ -421,6 +424,54 @@ def open_placeholder(path):
     return 0
 
 
+def get_cli():
+    """Download Proton's CLI from proton.me and check it against the checksum Proton publishes."""
+    import platform, urllib.request
+    want = {"x86_64": "linux/x64", "aarch64": "linux/arm64"}.get(platform.machine())
+    if not want:
+        raise Failed(f"Proton has no CLI for this processor ({platform.machine()})")
+    with urllib.request.urlopen(CLI_FEED, timeout=30) as r:
+        release = next(x for x in json.load(r)["Releases"] if x["CategoryName"] == "Stable")
+    file = next(f for f in release["Files"] if f["Platform"] == want)
+    if not file["Url"].startswith("https://proton.me/"):
+        raise Failed("unexpected download address")
+    print(f"Downloading Proton Drive CLI {release['Version']} from proton.me ...")
+    os.makedirs(os.path.dirname(OWN_CLI), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(OWN_CLI))
+    try:
+        digest = hashlib.sha512()
+        with urllib.request.urlopen(file["Url"], timeout=60) as r, os.fdopen(fd, "wb") as f:
+            while block := r.read(1 << 20):
+                digest.update(block)
+                f.write(block)
+        if digest.hexdigest() != file["Sha512CheckSum"].lower():
+            raise Failed("the download doesn't match Proton's checksum, so it was thrown away")
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, OWN_CLI)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    print(f"Saved to {OWN_CLI}")
+
+
+def setup():
+    if os.geteuid() == 0:
+        raise Failed("run this as your own user, not with sudo")
+    if not os.path.exists(CLI):
+        get_cli()
+    try:
+        cli("filesystem", "list", "/my-files", timeout=60)
+        print("Already signed in to Proton Drive.")
+    except Failed:
+        if subprocess.run([CLI, "auth", "login"]).returncode:
+            raise Failed("not signed in")
+        cli("filesystem", "list", "/my-files", timeout=60)
+    os.makedirs(DIR, exist_ok=True)
+    for args in (["daemon-reload"], ["enable", "protondrive-sync"], ["restart", "protondrive-sync"]):
+        subprocess.run(["systemctl", "--user", *args], check=True)
+    print(f"Done: {DIR} now syncs. Close every Dolphin window and open it again to see the badges.")
+
+
 def service():
     d = db()
     for x in os.listdir(TMP):  # left by a download that was cut off
@@ -467,7 +518,14 @@ def service():
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--open"]:
         sys.exit(max([open_placeholder(p) for p in sys.argv[2:]] or [1]))
-    if sys.argv[1:2] == ["--once"]:
+    if sys.argv[1:2] == ["--setup"]:
+        try:
+            setup()
+        except (Failed, OSError, subprocess.SubprocessError) as e:
+            sys.exit(f"Setup stopped: {e}")
+    elif sys.argv[1:2] == ["--once"]:
         one_pass(db())
+    elif sys.argv[1:]:
+        sys.exit(__doc__.strip())
     else:
         service()
