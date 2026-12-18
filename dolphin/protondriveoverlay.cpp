@@ -1,6 +1,7 @@
 // Dolphin badge: a green check on files in ~/protondrive that are on this computer and synced.
 // protondrive-sync marks a synced file with the attribute user.protondrive.synced = "inode:size:mtime_ns",
-// marks one being downloaded with user.protondrive.progress = "percent:pid" (a blue arrow and the percentage),
+// marks one being downloaded with user.protondrive.progress = "percent:pid" (a down arrow and the percentage),
+// one being uploaded with "up:pid" (an up arrow),
 // and touches ~/.local/state/protondrive-sync/stamp after each pass. See build.sh.
 #include <KOverlayIconPlugin>
 #include <QDir>
@@ -43,25 +44,27 @@ public:
 private:
     QStringList icons(const QString &path) const
     {
-        const int percent = downloading(path);
-        if (percent >= 0) {
+        const QByteArray now = transfer(path);
+        if (!now.isEmpty()) {
             const QString dir = QDir::homePath() + QStringLiteral("/.local/state/protondrive-sync/icons/");
-            return {dir + QStringLiteral("arrow.svg"), dir + QString::number(percent) + QStringLiteral(".svg")};
+            if (now == "up")
+                return {dir + QStringLiteral("up.svg")};
+            return {dir + QStringLiteral("arrow.svg"), dir + QString::number(qBound(0, now.toInt(), 100)) + QStringLiteral(".svg")};
         }
         return synced(path) ? QStringList{QStringLiteral("vcs-normal")} : QStringList{};
     }
-    // The percentage, or -1 when the file isn't being downloaded.
-    static int downloading(const QString &path)
+    // "up", a download's percentage, or nothing when the file isn't in transfer.
+    static QByteArray transfer(const QString &path)
     {
         char buf[64];
         const ssize_t n = lgetxattr(QFile::encodeName(path).constData(), "user.protondrive.progress", buf, sizeof buf);
         if (n <= 0)
-            return -1;
+            return {};
         const QList<QByteArray> parts = QByteArray(buf, n).split(':');
         const int pid = parts.value(1).toInt();
         if (pid <= 0 || kill(pid, 0) != 0)
-            return -1; // left by a download that died
-        return qBound(0, parts.value(0).toInt(), 100);
+            return {}; // left by a transfer that died
+        return parts.value(0);
     }
     static bool synced(const QString &path)
     {

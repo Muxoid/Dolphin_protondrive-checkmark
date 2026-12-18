@@ -125,7 +125,7 @@ def fetch(rel, node, shown):
     try:
         got = os.path.join(d, os.path.basename(rel))
         badge_icons()
-        progress(shown, 0)
+        progress([shown], 0)
         job = subprocess.Popen([CLI, "filesystem", "download", f"{REMOTE}/{rel}", d], stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         last = 0
@@ -140,7 +140,7 @@ def fetch(rel, node, shown):
                     now = 0
                 if now != last:
                     last = now
-                    progress(shown, now)
+                    progress([shown], now)
         if job.returncode:
             raise Failed((out.strip() or "proton-drive failed")[-400:])
         if not os.path.isfile(got):
@@ -155,7 +155,7 @@ def fetch(rel, node, shown):
         shutil.rmtree(d, ignore_errors=True)
         raise
     finally:
-        progress(shown, None)
+        progress([shown], None)
 
 
 def badge(full, st):
@@ -180,14 +180,15 @@ def stamp():
 
 
 def badge_icons():
-    """The pictures the Dolphin plugin shows on a file being downloaded: an arrow, and one per percentage."""
+    """The pictures the Dolphin plugin shows on a file in transfer: the arrows, and one per percentage."""
     d = os.path.join(STATE, "icons")
-    if os.path.exists(os.path.join(d, "v1")):
+    if os.path.exists(os.path.join(d, "v2")):
         return
     os.makedirs(d, exist_ok=True)
     svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">%s</svg>'
-    pics = {"arrow": '<circle cx="16" cy="16" r="15" fill="#1d78d6" stroke="#ffffff" stroke-width="2"/>'
-                     '<path d="M16 7v16M9 16.500l7 7 7-7" fill="none" stroke="#ffffff" stroke-width="4"/>'}
+    disc = '<circle cx="16" cy="16" r="15" fill="#1d78d6" stroke="#ffffff" stroke-width="2"/>'
+    line = '<path d="%s" fill="none" stroke="#ffffff" stroke-width="4"/>'
+    pics = {"arrow": disc + line % "M16 7v16M9 16.500l7 7 7-7", "up": disc + line % "M16 25v-16M9 15.500l7-7 7 7"}
     for n in range(101):
         pics[str(n)] = ('<rect x="0" y="5" width="32" height="22" rx="4" fill="#10161d"/>'
                         '<text x="16" y="19.500" text-anchor="middle" font-family="sans-serif" font-weight="bold" '
@@ -197,19 +198,20 @@ def badge_icons():
     for name, body in pics.items():
         with open(os.path.join(d, name + ".svg"), "w") as f:
             f.write(svg % body)
-    open(os.path.join(d, "v1"), "w").close()
+    open(os.path.join(d, "v2"), "w").close()
 
 
-def progress(path, percent):
-    """Show `percent` on the file at `path` in Dolphin; None takes it off. The process id lets the plugin
-    ignore what a download that died left behind."""
-    try:
-        if percent is None:
-            os.removexattr(path, "user.protondrive.progress")
-        else:
-            os.setxattr(path, "user.protondrive.progress", f"{percent}:{os.getpid()}".encode())
-    except OSError:
-        pass
+def progress(paths, value):
+    """Show a transfer on these files in Dolphin: a download's percentage, or "up" for an upload; None takes it
+    off. The process id lets the plugin ignore what a transfer that died left behind."""
+    for path in paths:
+        try:
+            if value is None:
+                os.removexattr(path, "user.protondrive.progress")
+            else:
+                os.setxattr(path, "user.protondrive.progress", f"{value}:{os.getpid()}".encode())
+        except OSError:
+            pass
     stamp()
 
 
@@ -304,9 +306,12 @@ def one_pass(d):
             continue  # its folder failed above
         for i in range(0, len(items), 50):
             part = items[i:i + 50]
+            paths = [os.path.join(DIR, p) for p, _ in part]
+            badge_icons()
+            progress(paths, "up")
             try:
                 out = cli("filesystem", "upload", "-j", "-f", "create-new-revision", "-d", "merge",
-                          *[os.path.join(DIR, p) for p, _ in part], f"{REMOTE}/{parent}".rstrip("/"))
+                          *paths, f"{REMOTE}/{parent}".rstrip("/"))
                 try:
                     done = json.loads(out.strip().splitlines()[-1])
                 except (ValueError, IndexError):
@@ -321,6 +326,8 @@ def one_pass(d):
                     log(f"uploaded: {p}")
             except Failed as e:
                 errors.append(f"{part[0][0]}: {e}")
+            finally:
+                progress(paths, None)
 
     for p, n in remote.items():
         full = os.path.join(DIR, p)

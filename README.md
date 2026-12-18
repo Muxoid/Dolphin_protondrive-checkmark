@@ -4,6 +4,7 @@ Keeps `~/protondrive` in step with a `protondrive` folder on Proton Drive, on Li
 
 - **Green check** in Dolphin on files that are on this computer and synced.
 - **Blue down arrow and a percentage** on a file while it downloads.
+- **Blue up arrow** on a file while it uploads.
 - **Files on demand:** a file that is only on Proton Drive shows as a tiny `name.proton` placeholder. Open it and the real file downloads, takes its place and opens.
 - **Two-way:** local changes upload within seconds; Proton Drive is checked about every 5 minutes.
 
@@ -71,7 +72,7 @@ sudo rm /usr/lib/qt6/plugins/kf6/overlayicon/protondriveoverlay.so
 
 ## How it works
 
-`protondrive-sync` is a Python service with no dependencies beyond the standard library. It remembers in SQLite what each file held when both sides last agreed, which is how it tells a local change from a remote one. A synced file gets the extended attribute `user.protondrive.synced` (inode, size and modification time), and the Dolphin plugin shows the check while that still matches. During a download, `user.protondrive.progress` holds the percentage.
+`protondrive-sync` is a Python service with no dependencies beyond the standard library. It remembers in SQLite what each file held when both sides last agreed, which is how it tells a local change from a remote one. A synced file gets the extended attribute `user.protondrive.synced` (inode, size and modification time), and the Dolphin plugin shows the check while that still matches. During a transfer, `user.protondrive.progress` holds the percentage, or `up` for an upload.
 
 ## License
 
